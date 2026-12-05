@@ -14,6 +14,7 @@ from cmus_status_scrobbler import (
     STATUS_PAUSED,
     STATUS_PLAYING,
     STATUS_STOPPED,
+    AuthSession,
     HttpEnv,
     ScrobblingEnv,
     Status,
@@ -381,7 +382,7 @@ class TestStatusDB(unittest.TestCase):
 		def noop_send_now_playing(_status: Status) -> None:
 			return None
 
-		def noop_auth() -> dict[str, str]:
+		def noop_auth() -> AuthSession:
 			raise AssertionError('auth should not be called in DB tests.')
 
 		http_env = HttpEnv(
@@ -407,7 +408,7 @@ class TestStatusDB(unittest.TestCase):
 		def noop_send_now_playing(_status: Status) -> None:
 			return None
 
-		def noop_auth() -> dict[str, str]:
+		def noop_auth() -> AuthSession:
 			raise AssertionError('auth should not be called in DB tests.')
 
 		http_env = HttpEnv(

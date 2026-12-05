@@ -2,6 +2,8 @@
 End-to-end tests for cmus_status_scrobbler.py using a stub HTTP server.
 """
 from __future__ import annotations
+import configparser
+import hashlib
 import io
 import json
 import os
@@ -13,11 +15,14 @@ import tempfile
 import threading
 import unittest
 import urllib.parse as up
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Callable, Optional, Union
 
-from cmus_status_scrobbler import STATUS_PLAYING, Status
+from cmus_status_scrobbler import (STATUS_PLAYING, Secret, Status,
+                                   build_app_config, parse_auth_session,
+                                   parse_auth_token)
 PYTHON_EXECUTABLE = sys.executable
 CMUS_STATUS_SCROBBLER_PATH = './cmus_status_scrobbler.py'
 
@@ -62,7 +67,8 @@ class StubScrobblerServer:
 					state.requests.append(record)
 				method = params.get('method', [''])[0]
 				if method in state.fail_methods:
-					self.send_response(500)
+					self.send_response(
+					    500, f"Rejected API key {params['api_key'][0]}")
 					self.end_headers()
 					return
 				response = state.make_response(method)
@@ -120,6 +126,7 @@ class E2ETestBase(unittest.TestCase):
 
 	def setUp(self) -> None:
 		self.temp_dir = tempfile.TemporaryDirectory()
+		self.log_path = Path(self.temp_dir.name, 'scrobbler.log')
 		self.ini_path = os.path.join(self.temp_dir.name, 'test.ini')
 		self.db_path = os.path.join(self.temp_dir.name, 'test.sqlite3')
 
@@ -136,6 +143,7 @@ class E2ETestBase(unittest.TestCase):
 			f.write(f'api_key = TEST_API_KEY\n')
 			f.write(f'shared_secret = TEST_SHARED_SECRET\n')
 			f.write(f'db_path = {self.db_path}\n')
+			f.write(f'log_path = {self.log_path}\n')
 			f.write(f'now_playing = {str(now_playing).lower()}\n')
 			f.write(f'format_xml = {str(format_xml).lower()}\n')
 			f.write('\n')
@@ -248,6 +256,17 @@ class E2ETestBase(unittest.TestCase):
 		self.assertIn(key, params)
 		self.assertTrue(params[key][0])
 
+	def assert_log_redacted(self, requests: list[RequestRecord]) -> None:
+		log = self.log_path.read_text()
+		self.assertIn('<REDACTED>', log)
+		for request in requests:
+			self.assertIn(request.params['method'][0], log)
+			for signature in request.params.get('api_sig', []):
+				self.assertNotIn(signature, log)
+		for value in ('TEST_API_KEY', 'TEST_SHARED_SECRET', 'TEST_TOKEN',
+		              'TEST_SK'):
+			self.assertNotIn(value, log)
+
 	def get_scrobble_items(
 	        self, params: dict[str, list[str]]) -> list[tuple[str, str]]:
 		indices = []
@@ -262,97 +281,120 @@ class E2ETestBase(unittest.TestCase):
 		return items
 
 
+class TestConfigSecrets(unittest.TestCase):
+
+	def test_secret_requires_explicit_plaintext_access(self) -> None:
+		secret = Secret('test-credential')
+		self.assertNotIsInstance(secret, str)
+		self.assertEqual('<REDACTED>', f'{secret}')
+		self.assertEqual('<REDACTED>', repr(secret))
+		with self.assertRaises(TypeError):
+			json.dumps(secret)
+		self.assertEqual('"<REDACTED>"', json.dumps(secret, default=str))
+		self.assertEqual('test-credential', secret.reveal())
+
+	def test_config_wraps_inherited_and_overridden_credentials(self) -> None:
+		conf = configparser.ConfigParser()
+		urls = {
+		    'api_url': 'https://example.test/api',
+		    'auth_url': 'https://example.test/auth'
+		}
+		conf.read_dict({
+		    'global': {
+		        'api_key': 'global-api',
+		        'shared_secret': 'global-shared'
+		    },
+		    'inherited':
+		    urls,
+		    'overridden':
+		    dict(urls,
+		         api_key='local-api',
+		         shared_secret='local-shared',
+		         session_key='local-session'),
+		})
+		config = build_app_config(conf,
+		                          default_db_path=':memory:',
+		                          default_log_db=False)
+		inherited, overridden = config.services
+		self.assertIsNone(inherited.session_key)
+		serialized = json.dumps(asdict(config), default=str)
+		for secret, raw in (
+		    (config.global_config.api_key, 'global-api'),
+		    (config.global_config.shared_secret, 'global-shared'),
+		    (inherited.api_key, 'global-api'),
+		    (inherited.shared_secret, 'global-shared'),
+		    (overridden.api_key, 'local-api'),
+		    (overridden.shared_secret, 'local-shared'),
+		    (overridden.session_key, 'local-session'),
+		):
+			assert isinstance(secret, Secret)
+			self.assertEqual(raw, secret.reveal())
+			self.assertEqual('<REDACTED>', str(secret))
+			self.assertNotIn(raw, repr(config))
+			self.assertNotIn(raw, serialized)
+		self.assertEqual('<REDACTED>',
+		                 json.loads(serialized)['services'][1]['session_key'])
+
+
 class TestAuthFlow(E2ETestBase):
 
+	def test_parse_xml_auth_without_lfm_envelope(self) -> None:
+		token = parse_auth_token('<token>private-token</token>',
+		                         format_xml=True)
+		session = parse_auth_session(
+		    '<session><key>private-key</key><name>tester</name></session>',
+		    format_xml=True)
+		self.assertEqual('private-token', token.reveal())
+		self.assertEqual('private-key', session.session_key.reveal())
+		self.assertEqual('tester', session.username)
+
+	def check_auth(self, xml: bool) -> None:
+		server = StubScrobblerServer(xml=xml)
+		self.addCleanup(server.stop)
+		self.write_ini(server.base_url, session_key=None, format_xml=xml)
+		process = subprocess.run(
+		    [
+		        PYTHON_EXECUTABLE, CMUS_STATUS_SCROBBLER_PATH, '--ini',
+		        self.ini_path, '--auth'
+		    ],
+		    input='\n',
+		    text=True,
+		    capture_output=True,
+		    check=True,
+		)
+		url = process.stdout.splitlines()[0]
+		self.assertEqual(server.base_url+'auth', url.split('?')[0])
+		self.assertEqual({
+		    'token': ['TEST_TOKEN'],
+		    'api_key': ['TEST_API_KEY']
+		}, up.parse_qs(up.urlsplit(url).query))
+		content = Path(self.ini_path).read_text()
+		self.assertIn('session_key = TEST_SK', content)
+		self.assertIn('username = tester', content)
+		requests = server.get_requests()
+		self.assertEqual(['auth.gettoken', 'auth.getsession'],
+		                 [req.params['method'][0] for req in requests])
+		for req in requests:
+			self.assert_param(req.params, 'api_key', 'TEST_API_KEY')
+			if xml:
+				self.assertNotIn('format', req.params)
+			else:
+				self.assert_param(req.params, 'format', 'json')
+		self.assert_param(requests[1].params, 'token', 'TEST_TOKEN')
+		self.assert_param(
+		    requests[1].params, 'api_sig',
+		    hashlib.md5(
+		        b'api_keyTEST_API_KEYmethodauth.getsessiontokenTEST_TOKENTEST_SHARED_SECRET'
+		    ).hexdigest())
+		self.assert_log_redacted(requests)
+		self.assertIn("AuthSession(session_key=<REDACTED>, username='tester')",
+		              self.log_path.read_text())
+
 	def test_auth_json(self) -> None:
-		server = StubScrobblerServer(xml=False)
-		try:
-			self.write_ini(server.base_url, session_key=None, format_xml=False)
-			cmd = [
-			    PYTHON_EXECUTABLE,
-			    CMUS_STATUS_SCROBBLER_PATH,
-			    '--ini',
-			    self.ini_path,
-			    '--auth',
-			]
-			process = subprocess.run(
-			    cmd,
-			    input='\n',
-			    text=True,
-			    check=True,
-			)
-			self.assertEqual(0, process.returncode)
-			with open(self.ini_path, 'r') as f:
-				content = f.read()
-			self.assertIn('session_key = TEST_SK', content)
-			self.assertIn('username = tester', content)
-			requests = server.get_requests()
-			self.assertEqual(2, len(requests))
-			token_reqs = [
-			    req for req in requests
-			    if req.params.get('method', [''])[0]=='auth.gettoken'
-			]
-			session_reqs = [
-			    req for req in requests
-			    if req.params.get('method', [''])[0]=='auth.getsession'
-			]
-			self.assertEqual(1, len(token_reqs))
-			self.assertEqual(1, len(session_reqs))
-			token_params = token_reqs[0].params
-			session_params = session_reqs[0].params
-			self.assert_param(token_params, 'api_key', 'TEST_API_KEY')
-			self.assert_param(token_params, 'format', 'json')
-			self.assert_param(session_params, 'api_key', 'TEST_API_KEY')
-			self.assert_param(session_params, 'token', 'TEST_TOKEN')
-			self.assert_param(session_params, 'format', 'json')
-			self.assert_param_present(session_params, 'api_sig')
-		finally:
-			server.stop()
+		self.check_auth(xml=False)
 
 	def test_auth_xml(self) -> None:
-		server = StubScrobblerServer(xml=True)
-		try:
-			self.write_ini(server.base_url, session_key=None, format_xml=True)
-			cmd = [
-			    PYTHON_EXECUTABLE,
-			    CMUS_STATUS_SCROBBLER_PATH,
-			    '--ini',
-			    self.ini_path,
-			    '--auth',
-			]
-			process = subprocess.run(
-			    cmd,
-			    input='\n',
-			    text=True,
-			    check=True,
-			)
-			self.assertEqual(0, process.returncode)
-			with open(self.ini_path, 'r') as f:
-				content = f.read()
-			self.assertIn('session_key = TEST_SK', content)
-			self.assertIn('username = tester', content)
-			requests = server.get_requests()
-			self.assertEqual(2, len(requests))
-			token_reqs = [
-			    req for req in requests
-			    if req.params.get('method', [''])[0]=='auth.gettoken'
-			]
-			session_reqs = [
-			    req for req in requests
-			    if req.params.get('method', [''])[0]=='auth.getsession'
-			]
-			self.assertEqual(1, len(token_reqs))
-			self.assertEqual(1, len(session_reqs))
-			token_params = token_reqs[0].params
-			session_params = session_reqs[0].params
-			self.assert_param(token_params, 'api_key', 'TEST_API_KEY')
-			self.assertNotIn('format', token_params)
-			self.assert_param(session_params, 'api_key', 'TEST_API_KEY')
-			self.assert_param(session_params, 'token', 'TEST_TOKEN')
-			self.assertNotIn('format', session_params)
-			self.assert_param_present(session_params, 'api_sig')
-		finally:
-			server.stop()
+		self.check_auth(xml=True)
 
 
 class TestScrobbleE2E(E2ETestBase):
@@ -383,6 +425,7 @@ class TestScrobbleE2E(E2ETestBase):
 		self.assertEqual([],
 		                 self.get_requests_by_method('track.updateNowPlaying'))
 		self.assertEqual([], self.read_db_updates())
+		self.assert_log_redacted(requests)
 
 	def test_scrobble_duration_is_positive_integer(self) -> None:
 		base = 1500
@@ -710,6 +753,8 @@ class TestNowPlayingFailure(E2ETestBase):
 			    req for req in requests
 			    if req.params.get('method', [''])[0]=='track.scrobble'
 			]
+			self.assert_log_redacted(update_reqs)
+			self.assertIn('HTTP 500', self.log_path.read_text())
 			self.assertEqual(1, len(update_reqs))
 			self.assertEqual([], scrobble_reqs)
 			updates = self.read_db_updates()

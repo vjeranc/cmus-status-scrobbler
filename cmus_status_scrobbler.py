@@ -22,9 +22,11 @@ import os
 import pickle
 import sqlite3
 import time
+import urllib.error
 import urllib.parse as up
 import urllib.request as ur
-from collections.abc import Callable, Sequence
+import xml.etree.ElementTree as ET
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from operator import attrgetter
 from typing import (
@@ -34,13 +36,14 @@ from typing import (
     NamedTuple,
     Optional,
     TYPE_CHECKING,
+    TypeVar,
     Union,
     get_args,
     get_origin,
     get_type_hints,
 )
 if TYPE_CHECKING:
-	from typing_extensions import TypeAlias, TypeGuard
+	from typing_extensions import TypeAlias
 STATUS_STOPPED = 'stopped'
 STATUS_PLAYING = 'playing'
 STATUS_PAUSED = 'paused'
@@ -49,8 +52,6 @@ SCROBBLER_GET_TOKEN = 'auth.gettoken'
 SCROBBLER_GET_SESSION = 'auth.getsession'
 SCROBBLER_NOW_PLAYING = 'track.updateNowPlaying'
 SCROBBLER_SCROBBLE = 'track.scrobble'
-
-KEYS_TO_REDACT = [b'api_key', b'sk', b'api_sig', b'token', b'session_key']
 
 JSONValue: 'TypeAlias' = Union[str, int, float, bool, None, List['JSONValue'],
                                Dict[str, 'JSONValue']]
@@ -126,10 +127,24 @@ class AppDefaults:
 	http_scrobble_timeout_secs: float
 
 
+class Secret:
+	"""Explicitly reveal credentials only where their plaintext is required."""
+	__slots__ = ('__value', )
+
+	def __init__(self, value: str) -> None:
+		self.__value = value
+
+	def __repr__(self) -> str:
+		return '<REDACTED>'
+
+	def reveal(self) -> str:
+		return self.__value
+
+
 @dataclass(frozen=True)
 class GlobalConfig:
-	api_key: str
-	shared_secret: str
+	api_key: Secret
+	shared_secret: Secret
 	db_path: str
 	log_db: bool
 	now_playing: bool
@@ -142,9 +157,9 @@ class ServiceConfig:
 	name: str
 	api_url: str
 	auth_url: str
-	api_key: str
-	shared_secret: str
-	session_key: Optional[str]
+	api_key: Secret
+	shared_secret: Secret
+	session_key: Optional[Secret]
 	now_playing: bool
 	format_xml: bool
 
@@ -285,8 +300,59 @@ def make_db_env(
 
 
 @dataclass(frozen=True)
+class AuthSession:
+	session_key: Secret
+	username: str
+
+
+def json_field(value: JSONValue, name: str) -> JSONValue:
+	if not isinstance(value, dict):
+		raise ValueError(f'Missing {name} in response.')
+	return value.get(name)
+
+
+def response_text(value: JSONValue, name: str) -> str:
+	if not isinstance(value, str):
+		raise ValueError(f'Missing {name} in response.')
+	return value
+
+
+def xml_field(root: ET.Element, name: str) -> Optional[str]:
+	element = next(root.iter(name), None)
+	return element.text if element is not None else None
+
+
+def parse_auth_token(payload: str, format_xml: bool) -> Secret:
+	token = (xml_field(ET.fromstring(payload), 'token')
+	         if format_xml else json_field(json.loads(payload), 'token'))
+	return Secret(response_text(token, 'token'))
+
+
+def parse_auth_session(payload: str, format_xml: bool) -> AuthSession:
+	if format_xml:
+		root = ET.fromstring(payload)
+		key: JSONValue = xml_field(root, 'key')
+		name: JSONValue = xml_field(root, 'name')
+	else:
+		session = json_field(json.loads(payload), 'session')
+		key = json_field(session, 'key')
+		name = json_field(session, 'name')
+	return AuthSession(session_key=Secret(response_text(key, 'session key')),
+	                   username=response_text(name, 'username'))
+
+
+def parse_track_response(payload: str, format_xml: bool) -> None:
+	if payload and not format_xml:
+		json.loads(payload)
+
+
+Response = TypeVar('Response')
+RequestValue: 'TypeAlias' = Union[str, Secret]
+
+
+@dataclass(frozen=True)
 class HttpEnv:
-	auth: Callable[[], dict[str, str]]
+	auth: Callable[[], AuthSession]
 	scrobble: Callable[[list[Status]], None]
 	send_now_playing: Callable[[Status], None]
 
@@ -295,7 +361,6 @@ def make_http_env(
     *,
     service_config: ServiceConfig,
     defaults: AppDefaults,
-    session_key: Optional[str],
     logger: logging.LoggerAdapter[logging.Logger],
 ) -> HttpEnv:
 
@@ -311,137 +376,79 @@ def make_http_env(
 			return None
 		return str(duration)
 
-	def is_json_value(value: JSONValue) -> TypeGuard[JSONValue]:
-		if value is None or isinstance(value, (str, int, float, bool)):
-			return True
-		if isinstance(value, list):
-			return all(is_json_value(item) for item in value)
-		if isinstance(value, dict):
-			return all(
-			    isinstance(key, str) and is_json_value(item)
-			    for key, item in value.items())
-		return False
-
 	def send_req(
 	    *,
-	    ignore_request_fail: bool,
 	    method: str,
 	    timeout_secs: Optional[float],
-	    params: dict[str, Optional[str]],
-	) -> JSONValue:
+	    params: Mapping[str, Optional[RequestValue]],
+	    parse_response: Callable[[str, bool], Response],
+	) -> Response:
 
-		def safe_utf8_encode(text: str) -> bytes:
-			try:
-				return text.encode('utf-8')
-			except UnicodeEncodeError:
-				return text.encode('utf-8', errors='ignore')
+		def encode_for_request(value: RequestValue) -> bytes:
+			text = value.reveal() if isinstance(value, Secret) else value
+			return text.encode('utf-8', errors='ignore')
 
-		def get_api_sig(encoded_params: dict[bytes, bytes],
-		                secret: str) -> str:
+		def get_api_sig(values: dict[str, RequestValue]) -> Secret:
 			sig = hashlib.md5()
-			for key in sorted(encoded_params):
-				sig.update(key)
-				sig.update(encoded_params[key])
-			sig.update(secret.encode('utf-8'))
-			return sig.hexdigest()
+			for key in sorted(values):
+				sig.update(key.encode('utf-8'))
+				sig.update(encode_for_request(values[key]))
+			sig.update(service_config.shared_secret.reveal().encode('utf-8'))
+			return Secret(sig.hexdigest())
 
-		def redact_dict(data: dict[bytes, bytes]) -> dict[bytes, bytes]:
-			return {
-			    key: (b'<REDACTED>' if key in KEYS_TO_REDACT else value)
-			    for key, value in data.items()
-			}
-
-		merged: dict[str, str] = {
+		merged: dict[str, RequestValue] = {
 		    'api_key': service_config.api_key,
 		    'method': method,
 		}
-		for key, value in params.items():
-			if value is None:
-				continue
-			merged[key] = value
-
+		merged.update(
+		    (key, value) for key, value in params.items() if value is not None)
+		if method!=SCROBBLER_GET_TOKEN:
+			merged['api_sig'] = get_api_sig(merged)
+		if not service_config.format_xml:
+			merged['format'] = 'json'
+		logger.info(merged)
 		encoded_params = {
-		    safe_utf8_encode(key): safe_utf8_encode(value)
+		    key: encode_for_request(value)
 		    for key, value in merged.items()
 		}
-		if method!=SCROBBLER_GET_TOKEN:
-			encoded_params[b'api_sig'] = safe_utf8_encode(
-			    get_api_sig(encoded_params, service_config.shared_secret))
-		if not service_config.format_xml:
-			encoded_params[b'format'] = b'json'
-		logger.info(redact_dict(encoded_params))
-		api_req = ur.Request(service_config.api_url,
-		                     headers={'User-Agent': defaults.http_user_agent})
 		timeout = (defaults.http_default_timeout_secs
 		           if timeout_secs is None else timeout_secs)
 		try:
 			with ur.urlopen(
-			    api_req,
+			    ur.Request(service_config.api_url,
+			               headers={'User-Agent': defaults.http_user_agent}),
 			    up.urlencode(encoded_params).encode(),
 			    timeout=timeout,
 			) as response:
-				payload: str = response.read().decode('utf-8')
-				logger.info(payload)
-				if not payload:
-					return None
-				if not service_config.format_xml:
-					loaded = json.loads(payload)
-					if not is_json_value(loaded):
-						raise ValueError('Unexpected JSON response.')
-					return loaded
-				return payload
-		except Exception:
-			if not ignore_request_fail:
-				raise
-			logger.exception('Ignoring error.')
-		return None
+				parsed = parse_response(response.read().decode('utf-8'),
+				                        service_config.format_xml)
+				logger.info('%s returned HTTP %s', method, response.status)
+				if parsed is not None:
+					logger.info(parsed)
+				return parsed
+		except Exception as error:
+			# HTTP reason phrases and parser errors can quote the response.
+			detail = (f'HTTP {error.code}' if isinstance(
+			    error, urllib.error.HTTPError) else type(error).__name__)
+			raise RuntimeError(f'{method} failed ({detail})') from None
 
-	def auth() -> dict[str, str]:
-
-		def require_text(value: JSONValue, label: str) -> str:
-			if not isinstance(value, str):
-				raise ValueError(f'Missing {label} in response.')
-			return value
-
-		def require_dict(value: JSONValue, label: str) -> dict[str, JSONValue]:
-			if not isinstance(value, dict):
-				raise ValueError(f'Missing {label} in response.')
-			return value
-
-		token_response = send_req(
-		    ignore_request_fail=False,
+	def auth() -> AuthSession:
+		token = send_req(
 		    method=SCROBBLER_GET_TOKEN,
 		    timeout_secs=None,
 		    params={},
+		    parse_response=parse_auth_token,
 		)
-		if service_config.format_xml:
-			token_payload = require_text(token_response, 'token')
-			token = token_payload.split('<token>')[1].split('</token>')[0]
-		else:
-			token_dict = require_dict(token_response, 'token')
-			token_value = token_dict.get('token')
-			token = require_text(token_value, 'token')
-		print(f'{service_config.auth_url}?'+
-		      up.urlencode(dict(token=token, api_key=service_config.api_key)))
+		print(f'{service_config.auth_url}?'+up.urlencode(
+		    dict(token=token.reveal(),
+		         api_key=service_config.api_key.reveal())))
 		input('Press <Enter> after visiting the link and allowing access...')
-		session_response = send_req(
-		    ignore_request_fail=False,
+		return send_req(
 		    method=SCROBBLER_GET_SESSION,
 		    timeout_secs=None,
 		    params={'token': token},
+		    parse_response=parse_auth_session,
 		)
-		if service_config.format_xml:
-			session_payload = require_text(session_response, 'session')
-			key = session_payload.split('<key>')[1].split('</key>')[0]
-			name = session_payload.split('<name>')[1].split('</name>')[0]
-			session: dict[str, JSONValue] = {'key': key, 'name': name}
-		else:
-			session_dict = require_dict(session_response, 'session')
-			session_value = session_dict.get('session')
-			session = require_dict(session_value, 'session')
-		session_key = require_text(session.get('key'), 'session key')
-		username = require_text(session.get('name'), 'username')
-		return {'session_key': session_key, 'username': username}
 
 	def scrobble(status_updates: list[Status]) -> None:
 
@@ -476,21 +483,23 @@ def make_http_env(
 		]
 		if not playing_updates:
 			return
-		batch_scrobble_request: dict[str, Optional[str]] = {'sk': session_key}
+		batch_scrobble_request: dict[str, Optional[RequestValue]] = {
+		    'sk': service_config.session_key
+		}
 		for i, status_update in enumerate(playing_updates):
 			batch_scrobble_request.update(make_scrobble(i, status_update))
 		send_req(
-		    ignore_request_fail=False,
 		    method=SCROBBLER_SCROBBLE,
 		    timeout_secs=defaults.http_scrobble_timeout_secs,
 		    params=batch_scrobble_request,
+		    parse_response=parse_track_response,
 		)
 
 	def send_now_playing(cur: Status) -> None:
 		if not service_config.now_playing or cur.status!=STATUS_PLAYING:
 			return
 		logger.info('Sending now playing')
-		params = dict(
+		params: dict[str, Optional[RequestValue]] = dict(
 		    artist=cur.artist,
 		    track=cur.title,
 		    album=cur.album,
@@ -499,14 +508,17 @@ def make_http_env(
 		    albumArtist=cur.albumartist
 		    if cur.artist!=cur.albumartist else None,
 		    mbid=cur.musicbrainz_trackid,
-		    sk=session_key,
+		    sk=service_config.session_key,
 		)
-		send_req(
-		    ignore_request_fail=True,
-		    method=SCROBBLER_NOW_PLAYING,
-		    timeout_secs=None,
-		    params=params,
-		)
+		try:
+			send_req(
+			    method=SCROBBLER_NOW_PLAYING,
+			    timeout_secs=None,
+			    params=params,
+			    parse_response=parse_track_response,
+			)
+		except RuntimeError as error:
+			logger.error('%s', error)
 
 	return HttpEnv(
 	    auth=auth,
@@ -745,14 +757,20 @@ def get_conf(conf_path: str) -> configparser.ConfigParser:
 	return conf
 
 
+def read_secret(section: configparser.SectionProxy,
+                name: str) -> Optional[Secret]:
+	value = section.get(name)
+	return None if value is None else Secret(value)
+
+
 def read_global_config(
     conf: configparser.ConfigParser,
     *,
     default_db_path: str,
     default_log_db: bool,
 ) -> GlobalConfig:
-	api_key = conf['global'].get('api_key')
-	shared_secret = conf['global'].get('shared_secret')
+	api_key = read_secret(conf['global'], 'api_key')
+	shared_secret = read_secret(conf['global'], 'shared_secret')
 	if api_key is None or shared_secret is None:
 		raise KeyError('Missing api_key/shared_secret in global config.')
 	return GlobalConfig(
@@ -775,18 +793,14 @@ def read_service_config(
 	auth_url = conf[section].get('auth_url')
 	if api_url is None or auth_url is None:
 		raise KeyError(f'Missing api_url/auth_url for {section}.')
-	api_key = conf[section].get('api_key', global_config.api_key)
-	shared_secret = conf[section].get('shared_secret',
-	                                  global_config.shared_secret)
-	if api_key is None or shared_secret is None:
-		raise KeyError(f'Missing credentials for {section}.')
 	return ServiceConfig(
 	    name=section,
 	    api_url=api_url,
 	    auth_url=auth_url,
-	    api_key=api_key,
-	    shared_secret=shared_secret,
-	    session_key=conf[section].get('session_key'),
+	    api_key=read_secret(conf[section], 'api_key') or global_config.api_key,
+	    shared_secret=read_secret(conf[section], 'shared_secret')
+	    or global_config.shared_secret,
+	    session_key=read_secret(conf[section], 'session_key'),
 	    now_playing=conf[section].getboolean(
 	        'now_playing',
 	        global_config.now_playing,
@@ -852,17 +866,20 @@ def db_connect(
 	return con
 
 
-def run_auth(
-    http_env: HttpEnv,
-    conf: configparser.ConfigParser,
-    service_name: str,
-    logger: logging.LoggerAdapter[logging.Logger],
-) -> configparser.ConfigParser:
-	try:
-		conf[service_name].update(http_env.auth())
-	except Exception:
-		logger.exception('Authentication failed.')
-	return conf
+def save_auth_sessions(conf_path: str, sessions: dict[str,
+                                                      AuthSession]) -> None:
+	if not sessions:
+		return
+	conf = get_conf(conf_path)
+	for name, session in sessions.items():
+		conf[name].update({
+		    'session_key':
+		    session.session_key.reveal().replace('%', '%%'),
+		    'username':
+		    session.username.replace('%', '%%'),
+		})
+	with open(conf_path, 'w') as handle:
+		conf.write(handle)
 
 
 def main() -> None:
@@ -881,9 +898,8 @@ def main() -> None:
 	parsed_args, rest = parser.parse_known_args()
 	args = Args(**vars(parsed_args))
 	conf_path = args.ini
-	conf = get_conf(conf_path)
 	app_config = build_app_config(
-	    conf,
+	    get_conf(conf_path),
 	    default_db_path=args.db_path,
 	    default_log_db=args.log_db,
 	)
@@ -891,25 +907,27 @@ def main() -> None:
 	logger = logging.getLogger('cmus_status_scrobbler')
 	base_logger = logging.LoggerAdapter(logger, {'service': '-'})
 	if args.auth:
-		with open(conf_path, 'w') as handle:
-			for service_config in app_config.services:
-				service_logger = logging.LoggerAdapter(
-				    logger,
-				    {'service': service_config.name},
+		sessions = {}
+		for service_config in app_config.services:
+			service_logger = logging.LoggerAdapter(
+			    logger,
+			    {'service': service_config.name},
+			)
+			if service_config.session_key is not None:
+				print(
+				    f'Session key already active for {service_config.name}. Skipping...'
 				)
-				if service_config.session_key is not None:
-					print(
-					    f'Session key already active for {service_config.name}. Skipping...'
-					)
-					continue
-				http_env = make_http_env(
-				    service_config=service_config,
-				    defaults=defaults,
-				    session_key=None,
-				    logger=service_logger,
-				)
-				run_auth(http_env, conf, service_config.name, service_logger)
-			conf.write(handle)
+				continue
+			http_env = make_http_env(
+			    service_config=service_config,
+			    defaults=defaults,
+			    logger=service_logger,
+			)
+			try:
+				sessions[service_config.name] = http_env.auth()
+			except Exception:
+				service_logger.exception('Authentication failed.')
+		save_auth_sessions(conf_path, sessions)
 		return
 	status = parse_cmus_status_line(rest, base_logger)
 	if args.cur_time is not None:
@@ -931,7 +949,6 @@ def main() -> None:
 			http_env = make_http_env(
 			    service_config=service_config,
 			    defaults=defaults,
-			    session_key=service_config.session_key,
 			    logger=service_logger,
 			)
 			env = make_scrobbling_env(
